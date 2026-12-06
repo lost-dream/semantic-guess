@@ -46,23 +46,42 @@ function Invoke-Rest([string]$Url) {
     return Invoke-RestMethod $Url -Headers $ApiHeaders
 }
 
-function Download-File([string]$Url, [string]$OutFile) {
+$Mirrors = @('https://ghfast.top/', 'https://gh-proxy.com/')
+
+function Download-File([string]$Url, [string]$OutFile, [string]$ExpectedSha256) {
     $curl = Get-Command curl.exe -ErrorAction SilentlyContinue
-    if ($curl) {
-        # curl.exe 默认不走 Windows 系统代理，国内代理用户必须显式传入
-        $proxy = Get-SystemProxy
-        if ($proxy) {
-            & curl.exe -L --fail --retry 3 --connect-timeout 30 --proxy $proxy -o $OutFile $Url
-        } else {
-            & curl.exe -L --fail --retry 3 --connect-timeout 30 -o $OutFile $Url
-        }
-        if ($LASTEXITCODE -ne 0 -and $proxy) {
-            & curl.exe -L --fail --retry 2 --connect-timeout 30 -o $OutFile $Url
-        }
-        if ($LASTEXITCODE -ne 0) { throw "下载失败（curl 退出码 $LASTEXITCODE）：$Url" }
-    } else {
+    if (-not $curl) {
         Invoke-WebRequest -Uri $Url -OutFile $OutFile -UseBasicParsing
+        if ($ExpectedSha256 -and (Get-FileHash $OutFile -Algorithm SHA256).Hash.ToLower() -ne $ExpectedSha256.ToLower()) {
+            Remove-Item $OutFile -Force
+            throw 'SHA256 校验失败，已删除下载文件。'
+        }
+        return
     }
+    # curl.exe 默认不走 Windows 系统代理；国内 GitHub 下载 CDN 常被限速，
+    # 按 直连 -> 系统代理 -> 国内镜像 逐路尝试，低于 200KB/s 持续 20 秒即中止换路。
+    # 完整性以 GitHub API 的 digest 为准，镜像被篡改也能发现。
+    $proxy = Get-SystemProxy
+    $attempts = @()
+    $attempts += ,@{ Name = 'GitHub 直连'; Args = @(); Url = $Url }
+    if ($proxy) { $attempts += ,@{ Name = '系统代理'; Args = @('--proxy', $proxy); Url = $Url } }
+    foreach ($m in $Mirrors) { $attempts += ,@{ Name = "加速镜像"; Args = @(); Url = "$m$Url" } }
+    $lastErr = ''
+    foreach ($a in $attempts) {
+        Write-Host "    尝试 $($a.Name) ..." -ForegroundColor DarkGray
+        & curl.exe -sSL --fail --retry 2 --connect-timeout 15 --speed-limit 204800 --speed-time 20 @($a.Args) -o $OutFile $a.Url
+        if ($LASTEXITCODE -ne 0) { $lastErr = "curl 退出码 $LASTEXITCODE"; continue }
+        if ($ExpectedSha256) {
+            $h = (Get-FileHash $OutFile -Algorithm SHA256).Hash.ToLower()
+            if ($h -ne $ExpectedSha256.ToLower()) {
+                Remove-Item $OutFile -Force
+                $lastErr = 'SHA256 不匹配'
+                continue
+            }
+        }
+        return
+    }
+    throw "所有下载通道均失败（最后错误：$lastErr）。请检查网络后重试，或到 Releases 页面手动下载：https://github.com/$Repo/releases/latest"
 }
 
 function Get-ChromePath {
@@ -108,22 +127,16 @@ if ($exe) {
     New-Item -ItemType Directory -Force -Path $tmp | Out-Null
     $zipPath = Join-Path $tmp $zipAsset.name
 
-    Write-Step "下载软件包（约 $sizeMB MB，视网速需要几分钟）"
-    Download-File $zipAsset.browser_download_url $zipPath
-
-    if ($shaAsset) {
-        Write-Step '校验 SHA256'
-        $shaText = Invoke-Rest $shaAsset.browser_download_url
-        $expected = ("$shaText" -split '\s+')[0].ToLower()
-        $actual = (Get-FileHash $zipPath -Algorithm SHA256).Hash.ToLower()
-        if ($expected -ne $actual) {
-            Remove-Item $zipPath -Force
-            throw 'SHA256 校验失败，已删除下载文件。请重新运行脚本，或到 Releases 页面手动下载。'
-        }
-        Write-Ok '校验通过'
-    } else {
-        Write-Warn 'Release 未提供校验文件，跳过校验。'
+    $expectedSha = $null
+    if ("$($zipAsset.digest)" -match '^sha256:([0-9a-fA-F]{64})$') {
+        $expectedSha = $Matches[1].ToLower()
+    } elseif ($shaAsset) {
+        $expectedSha = ((Invoke-Rest $shaAsset.browser_download_url) -split '\s+')[0].ToLower()
     }
+
+    Write-Step "下载软件包（约 $sizeMB MB，自动选择可用通道，视网速需要几分钟）"
+    Download-File $zipAsset.browser_download_url $zipPath $expectedSha
+    if ($expectedSha) { Write-Ok 'SHA256 校验通过' } else { Write-Warn '未获取到校验值，跳过校验。' }
 
     Write-Step '解压（约 1800 个文件，需要一两分钟）'
     Add-Type -AssemblyName System.IO.Compression.FileSystem
@@ -157,7 +170,9 @@ if (-not $SkipChrome) {
                 $ctmp = Join-Path $env:TEMP ('semantic-guess-chrome-' + [guid]::NewGuid().ToString('N'))
                 New-Item -ItemType Directory -Force -Path $ctmp | Out-Null
                 $czip = Join-Path $ctmp 'chrome-installer.zip'
-                Download-File $chromeAsset.browser_download_url $czip
+                $chromeSha = $null
+                if ("$($chromeAsset.digest)" -match '^sha256:([0-9a-fA-F]{64})$') { $chromeSha = $Matches[1].ToLower() }
+                Download-File $chromeAsset.browser_download_url $czip $chromeSha
                 Add-Type -AssemblyName System.IO.Compression.FileSystem
                 [System.IO.Compression.ZipFile]::ExtractToDirectory($czip, (Join-Path $ctmp 'x'))
                 $setup = Get-ChildItem (Join-Path $ctmp 'x') -Recurse -Filter '*.exe' | Select-Object -First 1

@@ -29,6 +29,12 @@ irm https://raw.githubusercontent.com/lost-dream/semantic-guess/main/install.ps1
 
 脚本会自动完成：下载最新发行包 → SHA256 完整性校验 → 解压到 `%LOCALAPPDATA%\SemanticGuess` → 在桌面创建「语义猜词」快捷方式 → 检测 Chrome（已安装则跳过，缺失才自动安装）→ 启动软件。
 
+下载自动按「GitHub 直连 → 系统代理 → 国内加速镜像」选择可用通道，完整性一律以 GitHub 官方 API 提供的 SHA256 为准（镜像传输被篡改也能发现）。如果你的网络连脚本都拉不下来，可用镜像备用命令：
+
+```powershell
+irm https://ghfast.top/https://raw.githubusercontent.com/lost-dream/semantic-guess/main/install.ps1 | iex
+```
+
 > 提示：安装包未做数字签名，Windows SmartScreen 可能提示"已保护你的电脑"，选择"仍要运行"即可。
 
 ## 手动安装
