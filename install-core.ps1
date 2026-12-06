@@ -23,10 +23,42 @@ function Write-Step([string]$m) { Write-Host "==> $m" -ForegroundColor Cyan }
 function Write-Ok([string]$m)   { Write-Host "    $m" -ForegroundColor Green }
 function Write-Warn([string]$m) { Write-Host "    $m" -ForegroundColor Yellow }
 
+function Get-SystemProxy {
+    $s = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings' -ErrorAction SilentlyContinue
+    if ($s -and $s.ProxyEnable -eq 1 -and $s.ProxyServer) {
+        $p = "$($s.ProxyServer)"
+        if ($p -match '=') {
+            $m = [regex]::Match($p, 'https?=([^;]+)')
+            if (-not $m.Success) { return $null }
+            $p = $m.Groups[1].Value
+        }
+        if ($p -notmatch '^https?://') { $p = "http://$p" }
+        return $p
+    }
+    return $null
+}
+
+function Invoke-Rest([string]$Url) {
+    $proxy = Get-SystemProxy
+    if ($proxy) {
+        try { return Invoke-RestMethod $Url -Headers $ApiHeaders -Proxy $proxy } catch { }
+    }
+    return Invoke-RestMethod $Url -Headers $ApiHeaders
+}
+
 function Download-File([string]$Url, [string]$OutFile) {
     $curl = Get-Command curl.exe -ErrorAction SilentlyContinue
     if ($curl) {
-        & curl.exe -L --fail --retry 3 --connect-timeout 30 -o $OutFile $Url
+        # curl.exe 默认不走 Windows 系统代理，国内代理用户必须显式传入
+        $proxy = Get-SystemProxy
+        if ($proxy) {
+            & curl.exe -L --fail --retry 3 --connect-timeout 30 --proxy $proxy -o $OutFile $Url
+        } else {
+            & curl.exe -L --fail --retry 3 --connect-timeout 30 -o $OutFile $Url
+        }
+        if ($LASTEXITCODE -ne 0 -and $proxy) {
+            & curl.exe -L --fail --retry 2 --connect-timeout 30 -o $OutFile $Url
+        }
         if ($LASTEXITCODE -ne 0) { throw "下载失败（curl 退出码 $LASTEXITCODE）：$Url" }
     } else {
         Invoke-WebRequest -Uri $Url -OutFile $OutFile -UseBasicParsing
@@ -54,7 +86,7 @@ Write-Host ''
 if (-not [Environment]::Is64BitOperatingSystem) { throw '本软件仅支持 64 位 Windows 10 / 11。' }
 
 Write-Step '获取最新发布信息'
-$release = Invoke-RestMethod "https://api.github.com/repos/$Repo/releases/latest" -Headers $ApiHeaders
+$release = Invoke-Rest "https://api.github.com/repos/$Repo/releases/latest"
 $zipAsset = $release.assets | Where-Object { $_.name -like 'semantic-guess-*.zip' } | Select-Object -First 1
 if (-not $zipAsset) { throw '最新 Release 中未找到软件包（semantic-guess-*.zip）。' }
 $shaAsset = $release.assets | Where-Object { $_.name -eq "$($zipAsset.name).sha256" } | Select-Object -First 1
@@ -81,7 +113,7 @@ if ($exe) {
 
     if ($shaAsset) {
         Write-Step '校验 SHA256'
-        $shaText = Invoke-RestMethod $shaAsset.browser_download_url -Headers $ApiHeaders
+        $shaText = Invoke-Rest $shaAsset.browser_download_url
         $expected = ("$shaText" -split '\s+')[0].ToLower()
         $actual = (Get-FileHash $zipPath -Algorithm SHA256).Hash.ToLower()
         if ($expected -ne $actual) {
